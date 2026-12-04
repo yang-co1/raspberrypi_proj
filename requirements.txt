@@ -1,1 +1,2 @@
 adafruit-circuitpython-htu21d
+gpiod>=2.2.2,<3
