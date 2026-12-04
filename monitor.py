@@ -1,8 +1,8 @@
 """도마뱀 사육장 온도·습도 모니터.
 
 라즈베리파이 + HW-220(HTU21D, I2C) 센서로 주기적으로 측정하고, 범위를 벗어나면 경고를 출력하고,
-모든 측정값을 log.csv에 기록한다. 고온이면 텔레그램으로 알린다
-(환경변수 TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID가 있을 때만).
+모든 측정값을 log.csv에 기록한다. 고온이거나 센서가 오래 응답하지 않으면
+텔레그램으로 알린다 (환경변수 TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID가 있을 때만).
 
 실행:   python3 monitor.py
 자체검사: python3 monitor.py --test   (센서 없이 PC에서도 동작)
@@ -25,9 +25,12 @@ READ_TIMEOUT_SEC = 5
 LOG_FILE = Path(__file__).with_name("log.csv")
 ALERT_REPEAT_MIN = 30    # 고온이 계속되면 이 간격(분)으로 다시 알림
 RECOVER_MARGIN = 0.5     # 27.0을 넘으면 고온, 26.5 이하로 내려와야 복구 (경계에서 알림 폭탄 방지)
-TELEGRAM_TIMEOUT_SEC = 10
-TOKEN_RE = re.compile(r"\d+:[A-Za-z0-9_-]+")      # BotFather 토큰 형식
-CHAT_ID_RE = re.compile(r"-?\d+|@[A-Za-z0-9_]+")  # 숫자 id 또는 @채널이름
+SENSOR_DOWN_MIN = 5      # 센서가 이 시간(분) 넘게 응답하지 않으면 알림
+TELEGRAM_TIMEOUT_SEC = 10  # 연결·응답 단계마다 기다리는 시간
+TELEGRAM_TOTAL_SEC = 30    # 전송 한 번에 쓰는 최대 시간 (DNS 지연 등으로 측정이 밀리지 않게)
+# \d는 아라비아 숫자 같은 비ASCII 숫자도 받으므로 [0-9]를 쓴다.
+TOKEN_RE = re.compile(r"[0-9]+:[A-Za-z0-9_-]+")       # BotFather 토큰 형식
+CHAT_ID_RE = re.compile(r"-?[0-9]+|@[A-Za-z0-9_]+")   # 숫자 id 또는 @채널이름
 
 
 def check(temp, hum):
@@ -52,9 +55,18 @@ def decide_alert(was_hot, temp, now, last_sent):
         return None, False, last_sent
     if temp <= TEMP_MAX - RECOVER_MARGIN:
         return f"✅ 온도 정상 복구 {temp:.1f}°C", False, now
-    if now - last_sent >= ALERT_REPEAT_MIN * 60:
+    if temp > TEMP_MAX and now - last_sent >= ALERT_REPEAT_MIN * 60:
         return f"🔥 아직 높음 {temp:.1f}°C (최대 {TEMP_MAX})", True, now
     return None, True, last_sent
+
+
+def decide_sensor_alert(alerted, read_ok, now, last_ok):
+    """센서 무응답 알림을 보낼지 정한다. (보낼 메시지 또는 None, 알림 보낸 상태)를 돌려준다."""
+    if read_ok:
+        return ("✅ 센서 다시 응답", False) if alerted else (None, False)
+    if not alerted and now - last_ok >= SENSOR_DOWN_MIN * 60:
+        return f"⚠ 센서 응답 없음 ({SENSOR_DOWN_MIN}분 넘게). 배선을 확인하세요.", True
+    return None, alerted
 
 
 def telegram_config(env):
@@ -78,19 +90,27 @@ def send_telegram(text, config):
     data = parse.urlencode({"chat_id": chat_id, "text": text}).encode()
     try:
         with request.urlopen(url, data=data, timeout=TELEGRAM_TIMEOUT_SEC) as resp:
-            return json.load(resp).get("ok") is True
+            body = json.load(resp)
+        if isinstance(body, dict) and body.get("ok") is True:
+            return True
+        print(f"⚠ 텔레그램 전송 실패: {_description(body) or '응답이 ok가 아님'}")
     except error.HTTPError as e:
         # 401 = 토큰 틀림, 400 "chat not found" = chat id 틀림. 응답 설명에는 토큰이 없다.
         try:
-            reason = json.load(e).get("description", "")
-        except ValueError:
+            reason = _description(json.load(e))
+        except Exception:  # noqa: BLE001 - 오류 응답 본문이 깨져도 이유만 비우고 넘어간다
             reason = ""
         print(f"⚠ 텔레그램 전송 실패: HTTP {e.code} {reason}")
-    except (error.URLError, TimeoutError, OSError) as e:
-        print(f"⚠ 텔레그램 전송 실패 (네트워크): {getattr(e, 'reason', e)}")
-    except ValueError as e:
-        print(f"⚠ 텔레그램 응답 해석 실패: {type(e).__name__}")
+    except error.URLError as e:
+        print(f"⚠ 텔레그램 전송 실패 (네트워크): {e.reason}")
+    except Exception as e:  # noqa: BLE001 - 아래 주석 참고, 실패는 출력함
+        # 알림 실패가 감시를 멈추면 안 된다. str(e)에는 토큰이 담긴 URL이 들어갈 수 있어 이름만 출력.
+        print(f"⚠ 텔레그램 전송 실패: {type(e).__name__}")
     return False
+
+
+def _description(body):
+    return str(body.get("description", "")) if isinstance(body, dict) else ""
 
 
 def log(temp, hum, alerts):
@@ -103,12 +123,12 @@ def log(temp, hum, alerts):
                     f"{temp:.1f}", f"{hum:.1f}", " / ".join(alerts)])
 
 
-class SensorTimeout(Exception):
-    """센서 무응답. OSError 계열이면 라이브러리의 `except OSError: pass`에 삼켜지므로 Exception을 직접 상속."""
+class AlarmTimeout(Exception):
+    """SIGALRM 시간 초과. OSError 계열이면 센서 라이브러리의 `except OSError: pass`에 삼켜지므로 Exception을 직접 상속."""
 
 
 def _timeout(signum, frame):
-    raise SensorTimeout("센서 응답 없음")
+    raise AlarmTimeout("응답 시간 초과")
 
 
 def main():
@@ -127,34 +147,61 @@ def main():
     print(f"모니터 시작: 온도 {TEMP_MIN}~{TEMP_MAX}°C, 습도 {HUM_MIN}~{HUM_MAX}%")
 
     tg, why = telegram_config(os.environ)
+
+    def notify(msg):
+        """메시지가 없거나, 텔레그램이 꺼져 있거나, 전송에 성공하면 True."""
+        if msg is None or tg is None:
+            return True
+        signal.alarm(TELEGRAM_TOTAL_SEC)
+        try:
+            ok = send_telegram(msg, tg)  # 알람이 안에서 울리면 send_telegram이 실패로 처리
+            signal.alarm(0)
+            return ok
+        except AlarmTimeout:  # 전송이 끝난 직후 알람이 울린 경우
+            signal.alarm(0)
+            print("⚠ 텔레그램 전송 시간 초과")
+            return False
+
     if tg is None:
         print(f"⚠ 텔레그램 알림 꺼짐: {why}")
-    elif send_telegram(f"🦎 모니터 시작 (고온 기준 {TEMP_MAX}°C 초과)", tg):
+    elif notify(f"🦎 모니터 시작 (고온 기준 {TEMP_MAX}°C 초과)"):
         print("텔레그램 연결 확인")
+    else:
+        print("⚠ 텔레그램 시작 메시지 전송 실패. 감시는 계속하고, 알림은 다음 측정 때 다시 시도한다.")
+
     was_hot, last_sent = False, None
+    sensor_alerted, last_ok = False, time.monotonic()
     try:
         while True:
             signal.alarm(READ_TIMEOUT_SEC)
             try:
                 temp, hum = sensor.temperature, sensor.relative_humidity
                 signal.alarm(0)  # try 안에서 끄므로, 끄기 직전에 울려도 아래 except가 잡는다
-            except (OSError, RuntimeError, ValueError, SensorTimeout) as e:
+            except (OSError, RuntimeError, ValueError, AlarmTimeout) as e:
                 signal.alarm(0)  # 대기 중에 알람이 울려 except 밖으로 새지 않게 먼저 끈다
-                # ValueError = CRC 불일치(통신 잡음), SensorTimeout = 센서 무응답
+                # ValueError = CRC 불일치(통신 잡음), AlarmTimeout = 센서 무응답
                 print(f"⚠ 센서 읽기 실패, 재시도: {e}")
+                msg, alerted = decide_sensor_alert(sensor_alerted, False, time.monotonic(), last_ok)
+                if notify(msg):
+                    sensor_alerted = alerted
                 time.sleep(2)
                 continue
+            last_ok = time.monotonic()
+            msg, alerted = decide_sensor_alert(sensor_alerted, True, last_ok, last_ok)
+            if notify(msg):
+                sensor_alerted = alerted
+
             hum = min(max(hum, 0.0), 100.0)  # 라이브러리가 범위 밖 값을 그대로 돌려줄 수 있음
             alerts = check(temp, hum)
-            msg, now_hot, sent_at = decide_alert(was_hot, temp, time.monotonic(), last_sent)
-            # 전송에 실패하면 상태를 그대로 둬서 다음 측정 때 다시 보낸다.
-            if msg is None or tg is None or send_telegram(msg, tg):
-                was_hot, last_sent = now_hot, sent_at
             try:
-                log(temp, hum, alerts)
+                log(temp, hum, alerts)  # 전송이 느려져도 기록은 먼저 남긴다
             except OSError as e:
                 # 기록이 안 돼도 감시와 경고는 계속한다.
                 print(f"⚠ log.csv 기록 실패: {e}")
+            msg, now_hot, sent_at = decide_alert(was_hot, temp, time.monotonic(), last_sent)
+            # 전송에 실패하면 상태를 그대로 둬서 다음 측정 때 다시 보낸다.
+            if notify(msg):
+                was_hot, last_sent = now_hot, sent_at
             status = "⚠ " + " / ".join(alerts) if alerts else "정상"
             print(f"{datetime.now():%H:%M:%S}  {temp:.1f}°C  {hum:.1f}%  {status}")
             time.sleep(INTERVAL_SEC)
@@ -177,7 +224,7 @@ def self_test():
             rows = list(csv.reader(f))
     assert rows[0] == ["time", "temp_c", "humidity", "alerts"]
     assert rows[1][1:] == ["24.0", "65.0", ""] and "온도 높음" in rows[2][3]
-    assert not issubclass(SensorTimeout, OSError)  # 라이브러리에 삼켜지지 않아야 함
+    assert not issubclass(AlarmTimeout, OSError)  # 라이브러리에 삼켜지지 않아야 함
 
     # 텔레그램 고온 알림: (메시지, 고온 상태, 마지막 발송 시각)
     repeat = ALERT_REPEAT_MIN * 60
