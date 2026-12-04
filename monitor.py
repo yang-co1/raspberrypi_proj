@@ -1,16 +1,21 @@
 """도마뱀 사육장 온도·습도 모니터.
 
 라즈베리파이 + HW-220(HTU21D, I2C) 센서로 주기적으로 측정하고, 범위를 벗어나면 경고를 출력하고,
-모든 측정값을 log.csv에 기록한다.
+모든 측정값을 log.csv에 기록한다. 고온이면 텔레그램으로 알린다
+(환경변수 TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID가 있을 때만).
 
 실행:   python3 monitor.py
 자체검사: python3 monitor.py --test   (센서 없이 PC에서도 동작)
 """
 import csv
+import json
+import os
+import re
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib import error, parse, request
 
 # 크레스티드 게코 기준. 28°C 이상이 오래가면 열 스트레스 위험.
 TEMP_MIN, TEMP_MAX = 18.0, 27.0   # °C (밤 18~22, 낮 22~26이 적정)
@@ -20,6 +25,9 @@ READ_TIMEOUT_SEC = 5
 LOG_FILE = Path(__file__).with_name("log.csv")
 ALERT_REPEAT_MIN = 30    # 고온이 계속되면 이 간격(분)으로 다시 알림
 RECOVER_MARGIN = 0.5     # 27.0을 넘으면 고온, 26.5 이하로 내려와야 복구 (경계에서 알림 폭탄 방지)
+TELEGRAM_TIMEOUT_SEC = 10
+TOKEN_RE = re.compile(r"\d+:[A-Za-z0-9_-]+")      # BotFather 토큰 형식
+CHAT_ID_RE = re.compile(r"-?\d+|@[A-Za-z0-9_]+")  # 숫자 id 또는 @채널이름
 
 
 def check(temp, hum):
@@ -47,6 +55,42 @@ def decide_alert(was_hot, temp, now, last_sent):
     if now - last_sent >= ALERT_REPEAT_MIN * 60:
         return f"🔥 아직 높음 {temp:.1f}°C (최대 {TEMP_MAX})", True, now
     return None, True, last_sent
+
+
+def telegram_config(env):
+    """환경변수에서 (토큰, chat id)를 읽는다. 없거나 형식이 틀리면 None과 이유를 돌려준다."""
+    token = env.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = env.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        return None, "TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID 환경변수가 없음"
+    # 형식 검사: 이상한 문자가 섞이면 urllib 오류 메시지에 토큰이 담긴 URL이 찍힐 수 있다.
+    if not TOKEN_RE.fullmatch(token):
+        return None, "TELEGRAM_BOT_TOKEN 형식이 틀림 (예: 123456:ABC-def)"
+    if not CHAT_ID_RE.fullmatch(chat_id):
+        return None, "TELEGRAM_CHAT_ID 형식이 틀림 (숫자 또는 @채널이름)"
+    return (token, chat_id), None
+
+
+def send_telegram(text, config):
+    """텔레그램으로 메시지를 보낸다. 성공하면 True. 실패 이유는 출력하되 토큰은 절대 출력하지 않는다."""
+    token, chat_id = config
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    data = parse.urlencode({"chat_id": chat_id, "text": text}).encode()
+    try:
+        with request.urlopen(url, data=data, timeout=TELEGRAM_TIMEOUT_SEC) as resp:
+            return json.load(resp).get("ok") is True
+    except error.HTTPError as e:
+        # 401 = 토큰 틀림, 400 "chat not found" = chat id 틀림. 응답 설명에는 토큰이 없다.
+        try:
+            reason = json.load(e).get("description", "")
+        except ValueError:
+            reason = ""
+        print(f"⚠ 텔레그램 전송 실패: HTTP {e.code} {reason}")
+    except (error.URLError, TimeoutError, OSError) as e:
+        print(f"⚠ 텔레그램 전송 실패 (네트워크): {getattr(e, 'reason', e)}")
+    except ValueError as e:
+        print(f"⚠ 텔레그램 응답 해석 실패: {type(e).__name__}")
+    return False
 
 
 def log(temp, hum, alerts):
@@ -81,6 +125,13 @@ def main():
     # 라이브러리는 센서가 빠지면 읽기 안에서 무한 대기한다. 5초 넘으면 끊는다.
     signal.signal(signal.SIGALRM, _timeout)
     print(f"모니터 시작: 온도 {TEMP_MIN}~{TEMP_MAX}°C, 습도 {HUM_MIN}~{HUM_MAX}%")
+
+    tg, why = telegram_config(os.environ)
+    if tg is None:
+        print(f"⚠ 텔레그램 알림 꺼짐: {why}")
+    elif send_telegram(f"🦎 모니터 시작 (고온 기준 {TEMP_MAX}°C 초과)", tg):
+        print("텔레그램 연결 확인")
+    was_hot, last_sent = False, None
     try:
         while True:
             signal.alarm(READ_TIMEOUT_SEC)
@@ -95,6 +146,10 @@ def main():
                 continue
             hum = min(max(hum, 0.0), 100.0)  # 라이브러리가 범위 밖 값을 그대로 돌려줄 수 있음
             alerts = check(temp, hum)
+            msg, now_hot, sent_at = decide_alert(was_hot, temp, time.monotonic(), last_sent)
+            # 전송에 실패하면 상태를 그대로 둬서 다음 측정 때 다시 보낸다.
+            if msg is None or tg is None or send_telegram(msg, tg):
+                was_hot, last_sent = now_hot, sent_at
             try:
                 log(temp, hum, alerts)
             except OSError as e:
@@ -136,6 +191,15 @@ def self_test():
     assert decide_alert(True, 26.8, 200, 100) == (None, True, 100)          # 26.5~27 사이: 아직 복구 아님
     msg, hot, _ = decide_alert(True, TEMP_MAX - RECOVER_MARGIN, 200, 100)   # 26.5 이하 → 복구 알림
     assert msg.startswith("✅ 온도 정상 복구 26.5°C") and not hot
+
+    # 텔레그램 설정 검증: 없거나 형식이 틀리면 꺼짐, 이유에 토큰 값은 안 들어감
+    good = {"TELEGRAM_BOT_TOKEN": "123456:ABC-def_9", "TELEGRAM_CHAT_ID": "987654"}
+    assert telegram_config(good) == (("123456:ABC-def_9", "987654"), None)
+    assert telegram_config({**good, "TELEGRAM_CHAT_ID": "-100123"})[0] is not None  # 그룹 id
+    assert telegram_config({})[0] is None
+    bad, why = telegram_config({**good, "TELEGRAM_BOT_TOKEN": "123456:SECRETX yz\n"})
+    assert bad is None and "SECRETX" not in why
+    assert telegram_config({**good, "TELEGRAM_CHAT_ID": "12; rm"})[0] is None
     print("자체검사 통과")
 
 
