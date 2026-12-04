@@ -2,4 +2,4 @@ __pycache__/
 venv/
 log.csv
 .ruff_cache/
-.env
+.env*
