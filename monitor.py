@@ -18,6 +18,8 @@ HUM_MIN, HUM_MAX = 50.0, 85.0     # % (분무 직후 80% 안팎, 낮에는 50~60
 INTERVAL_SEC = 60
 READ_TIMEOUT_SEC = 5
 LOG_FILE = Path(__file__).with_name("log.csv")
+ALERT_REPEAT_MIN = 30    # 고온이 계속되면 이 간격(분)으로 다시 알림
+RECOVER_MARGIN = 0.5     # 27.0을 넘으면 고온, 26.5 이하로 내려와야 복구 (경계에서 알림 폭탄 방지)
 
 
 def check(temp, hum):
@@ -32,6 +34,19 @@ def check(temp, hum):
     elif hum > HUM_MAX:
         alerts.append(f"습도 높음 {hum:.1f}% (최대 {HUM_MAX})")
     return alerts
+
+
+def decide_alert(was_hot, temp, now, last_sent):
+    """고온 알림을 보낼지 정한다. (보낼 메시지 또는 None, 고온 상태, 마지막 발송 시각)을 돌려준다."""
+    if not was_hot:
+        if temp > TEMP_MAX:
+            return f"🔥 온도 높음 {temp:.1f}°C (최대 {TEMP_MAX})", True, now
+        return None, False, last_sent
+    if temp <= TEMP_MAX - RECOVER_MARGIN:
+        return f"✅ 온도 정상 복구 {temp:.1f}°C", False, now
+    if now - last_sent >= ALERT_REPEAT_MIN * 60:
+        return f"🔥 아직 높음 {temp:.1f}°C (최대 {TEMP_MAX})", True, now
+    return None, True, last_sent
 
 
 def log(temp, hum, alerts):
