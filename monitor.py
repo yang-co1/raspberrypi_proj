@@ -108,6 +108,19 @@ def self_test():
     assert rows[0] == ["time", "temp_c", "humidity", "alerts"]
     assert rows[1][1:] == ["24.0", "65.0", ""] and "온도 높음" in rows[2][3]
     assert not issubclass(SensorTimeout, OSError)  # 라이브러리에 삼켜지지 않아야 함
+
+    # 텔레그램 고온 알림: (메시지, 고온 상태, 마지막 발송 시각)
+    repeat = ALERT_REPEAT_MIN * 60
+    assert decide_alert(False, 25.0, 0, None) == (None, False, None)        # 정상이면 조용
+    assert decide_alert(False, TEMP_MAX, 0, None)[0] is None                # 경계값 27.0은 정상
+    msg, hot, sent = decide_alert(False, 28.3, 100, None)                   # 고온 진입 → 즉시 알림
+    assert msg.startswith("🔥 온도 높음 28.3°C") and hot and sent == 100
+    assert decide_alert(True, 28.5, 160, 100) == (None, True, 100)          # 1분 뒤엔 중복 안 보냄
+    msg, hot, sent = decide_alert(True, 28.5, 100 + repeat, 100)            # 30분 지나면 재알림
+    assert msg.startswith("🔥 아직 높음 28.5°C") and hot and sent == 100 + repeat
+    assert decide_alert(True, 26.8, 200, 100) == (None, True, 100)          # 26.5~27 사이: 아직 복구 아님
+    msg, hot, _ = decide_alert(True, TEMP_MAX - RECOVER_MARGIN, 200, 100)   # 26.5 이하 → 복구 알림
+    assert msg.startswith("✅ 온도 정상 복구 26.5°C") and not hot
     print("자체검사 통과")
 
 
