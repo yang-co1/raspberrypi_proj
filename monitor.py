@@ -1,7 +1,7 @@
 """도마뱀 사육장 온도·습도 모니터.
 
 라즈베리파이 + HW-220(HTU21D, I2C) 센서로 주기적으로 측정하고, 범위를 벗어나면 경고를 출력하고,
-모든 측정값을 log.csv에 기록한다. 고온이거나 센서가 오래 응답하지 않으면
+모든 측정값을 log.csv에 기록한다. 측정값이 범위를 벗어날 때마다, 그리고 센서가 오래 응답하지 않으면
 텔레그램으로 알린다 (환경변수 TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID가 있을 때만).
 
 실행:   python3 monitor.py
@@ -24,11 +24,9 @@ from urllib import error, parse, request
 # 크레스티드 게코 기준. 28°C 이상이 오래가면 열 스트레스 위험.
 TEMP_MIN, TEMP_MAX = 18.0, 27.0   # °C (밤 18~22, 낮 22~26이 적정)
 HUM_MIN, HUM_MAX = 50.0, 85.0     # % (분무 직후 80% 안팎, 낮에는 50~60%까지 마름)
-INTERVAL_SEC = 60
+INTERVAL_SEC = 5   # 시연용. 평소에는 60(1분)이면 충분하다
 READ_TIMEOUT_SEC = 5
 LOG_FILE = Path(__file__).with_name("log.csv")
-ALERT_REPEAT_MIN = 30    # 고온이 계속되면 이 간격(분)으로 다시 알림
-RECOVER_MARGIN = 0.5     # 27.0을 넘으면 고온, 26.5 이하로 내려와야 복구 (경계에서 알림 폭탄 방지)
 SENSOR_DOWN_MIN = 5      # 센서가 이 시간(분) 넘게 응답하지 않으면 알림
 TELEGRAM_TIMEOUT_SEC = 10  # 연결·응답 단계마다 기다리는 시간
 TELEGRAM_TOTAL_SEC = 30    # 전송 한 번에 쓰는 최대 시간 (DNS 지연 등으로 측정이 밀리지 않게)
@@ -56,17 +54,17 @@ def check(temp, hum):
     return alerts
 
 
-def decide_alert(was_hot, temp, now, last_sent):
-    """고온 알림을 보낼지 정한다. (보낼 메시지 또는 None, 고온 상태, 마지막 발송 시각)을 돌려준다."""
-    if not was_hot:
-        if temp > TEMP_MAX:
-            return f"🔥 온도 높음 {temp:.1f}°C (최대 {TEMP_MAX})", True, now
-        return None, False, last_sent
-    if temp <= TEMP_MAX - RECOVER_MARGIN:
-        return f"✅ 온도 정상 복구 {temp:.1f}°C", False, now
-    if temp > TEMP_MAX and now - last_sent >= ALERT_REPEAT_MIN * 60:
-        return f"🔥 아직 높음 {temp:.1f}°C (최대 {TEMP_MAX})", True, now
-    return None, True, last_sent
+def decide_alert(was_bad, temp, hum, alerts, stamp):
+    """측정 알림을 정한다. (보낼 메시지 또는 None, 이상 상태)를 돌려준다.
+
+    범위를 벗어난 측정은 매번 알리고, 이상이 알려진 뒤 처음 정상으로 돌아오면 복구를 한 번 알린다.
+    """
+    reading = f"{stamp} {temp:.1f}°C {hum:.1f}%"
+    if alerts:
+        return f"⚠ {reading}\n" + "\n".join(alerts), True
+    if was_bad:
+        return f"✅ 정상 복구 {reading}", False
+    return None, False
 
 
 def decide_sensor_alert(alerted, read_ok, now, last_ok):
@@ -302,12 +300,13 @@ def main():
     if tg is None:
         print(f"⚠ 텔레그램 알림 꺼짐: {why}")
     else:
-        if notify(f"🦎 모니터 시작 (고온 기준 {TEMP_MAX}°C 초과). '사진'을 보내면 찍어 보내요"):
+        if notify(f"🦎 모니터 시작 (온도 {TEMP_MIN}~{TEMP_MAX}°C, 습도 {HUM_MIN}~{HUM_MAX}% 벗어나면 측정마다 알림). "
+                  "'사진'을 보내면 찍어 보내요"):
             print("텔레그램 연결 확인")
         else:
             print("⚠ 텔레그램 시작 메시지 전송 실패. 감시는 계속하고, 알림은 다음 측정 때 다시 시도한다.")
 
-    was_hot, last_sent = False, None
+    was_bad = False  # 이상 알림이 실제로 전송된 상태인지 (복구 알림을 보낼지 판단)
     sensor_alerted, last_ok = False, time.monotonic()
     last_photo, caption = None, "🦎 센서 값 없음"
     try:
@@ -338,10 +337,11 @@ def main():
             except OSError as e:
                 # 기록이 안 돼도 감시와 경고는 계속한다.
                 print(f"⚠ log.csv 기록 실패: {e}")
-            msg, now_hot, sent_at = decide_alert(was_hot, temp, time.monotonic(), last_sent)
-            # 전송에 실패하면 상태를 그대로 둬서 다음 측정 때 다시 보낸다.
+            msg, now_bad = decide_alert(was_bad, temp, hum, alerts, f"{datetime.now():%H:%M}")
+            # 전송에 실패하면 상태를 그대로 둔다: 이상은 다음 측정 때 어차피 다시 보내고,
+            # 복구 알림은 다음 측정 때 다시 시도한다.
             if notify(msg):
-                was_hot, last_sent = now_hot, sent_at
+                was_bad = now_bad
             status = "⚠ " + " / ".join(alerts) if alerts else "정상"
             print(f"{datetime.now():%H:%M:%S}  {temp:.1f}°C  {hum:.1f}%  {status}")
             caption = f"🦎 {datetime.now():%H:%M} 측정 {temp:.1f}°C {hum:.1f}%"
@@ -367,19 +367,20 @@ def self_test():
     assert rows[1][1:] == ["24.0", "65.0", ""] and "온도 높음" in rows[2][3]
     assert not issubclass(AlarmTimeout, OSError)  # 라이브러리에 삼켜지지 않아야 함
 
-    # 텔레그램 고온 알림: (메시지, 고온 상태, 마지막 발송 시각)
-    repeat = ALERT_REPEAT_MIN * 60
-    assert decide_alert(False, 25.0, 0, None) == (None, False, None)        # 정상이면 조용
-    assert decide_alert(False, TEMP_MAX, 0, None)[0] is None                # 경계값 27.0은 정상
-    msg, hot, sent = decide_alert(False, 28.3, 100, None)                   # 고온 진입 → 즉시 알림
-    assert msg.startswith("🔥 온도 높음 28.3°C") and hot and sent == 100
-    assert decide_alert(True, 28.5, 160, 100) == (None, True, 100)          # 1분 뒤엔 중복 안 보냄
-    msg, hot, sent = decide_alert(True, 28.5, 100 + repeat, 100)            # 30분 지나면 재알림
-    assert msg.startswith("🔥 아직 높음 28.5°C") and hot and sent == 100 + repeat
-    assert decide_alert(True, 26.8, 200, 100) == (None, True, 100)          # 26.5~27 사이: 아직 복구 아님
-    assert decide_alert(True, 26.8, 100 + repeat, 100) == (None, True, 100)  # 그 구간에선 "아직 높음"도 안 보냄
-    msg, hot, _ = decide_alert(True, TEMP_MAX - RECOVER_MARGIN, 200, 100)   # 26.5 이하 → 복구 알림
-    assert msg.startswith("✅ 온도 정상 복구 26.5°C") and not hot
+    # 텔레그램 측정 알림: (메시지, 이상 상태)
+    def alert(was_bad, temp, hum):
+        return decide_alert(was_bad, temp, hum, check(temp, hum), "21:04")
+    assert alert(False, 24.0, 65.0) == (None, False)                        # 정상이면 조용
+    assert alert(False, TEMP_MAX, HUM_MAX) == (None, False)                 # 경계값은 정상
+    for temp, hum, word in [(28.3, 65.0, "온도 높음"), (16.0, 65.0, "온도 낮음"),
+                            (24.0, 29.1, "습도 낮음"), (24.0, 90.0, "습도 높음")]:
+        msg, bad = alert(False, temp, hum)                                  # 어느 항목이든 벗어나면 알림
+        assert bad and msg.startswith(f"⚠ 21:04 {temp:.1f}°C {hum:.1f}%") and word in msg, msg
+    msg, bad = alert(True, 28.5, 40.0)                                      # 이상이 계속되면 매 측정마다 다시
+    assert bad and "온도 높음" in msg and "습도 낮음" in msg
+    msg, bad = alert(True, 24.0, 65.0)                                      # 정상으로 돌아오면 복구 한 번
+    assert msg == "✅ 정상 복구 21:04 24.0°C 65.0%" and not bad
+    assert alert(False, 24.0, 65.0) == (None, False)                        # 복구 뒤엔 다시 조용
 
     # 텔레그램 설정 검증: 없거나 형식이 틀리면 꺼짐, 이유에 토큰 값은 안 들어감
     good = {"TELEGRAM_BOT_TOKEN": "123456:ABC-def_9", "TELEGRAM_CHAT_ID": "987654"}
