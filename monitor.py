@@ -189,6 +189,7 @@ def self_test():
     msg, hot, sent = decide_alert(True, 28.5, 100 + repeat, 100)            # 30분 지나면 재알림
     assert msg.startswith("🔥 아직 높음 28.5°C") and hot and sent == 100 + repeat
     assert decide_alert(True, 26.8, 200, 100) == (None, True, 100)          # 26.5~27 사이: 아직 복구 아님
+    assert decide_alert(True, 26.8, 100 + repeat, 100) == (None, True, 100)  # 그 구간에선 "아직 높음"도 안 보냄
     msg, hot, _ = decide_alert(True, TEMP_MAX - RECOVER_MARGIN, 200, 100)   # 26.5 이하 → 복구 알림
     assert msg.startswith("✅ 온도 정상 복구 26.5°C") and not hot
 
@@ -200,6 +201,60 @@ def self_test():
     bad, why = telegram_config({**good, "TELEGRAM_BOT_TOKEN": "123456:SECRETX yz\n"})
     assert bad is None and "SECRETX" not in why
     assert telegram_config({**good, "TELEGRAM_CHAT_ID": "12; rm"})[0] is None
+    assert telegram_config({**good, "TELEGRAM_BOT_TOKEN": "١٢٣:AAH"})[0] is None  # 아라비아 숫자 등 비ASCII 거부
+
+    # 센서 무응답 알림: (메시지, 알림 보낸 상태)
+    down = SENSOR_DOWN_MIN * 60
+    assert decide_sensor_alert(False, True, 1000, 0) == (None, False)
+    assert decide_sensor_alert(False, False, down - 1, 0) == (None, False)  # 잠깐 끊긴 건 조용
+    msg, alerted = decide_sensor_alert(False, False, down, 0)
+    assert msg.startswith("⚠ 센서 응답 없음") and alerted
+    assert decide_sensor_alert(True, False, down * 3, 0) == (None, True)   # 한 번만 보냄
+    msg, alerted = decide_sensor_alert(True, True, down * 3, 0)
+    assert msg.startswith("✅ 센서 다시 응답") and not alerted
+
+    # 텔레그램 전송 실패는 어떤 형태든 False로 끝나고, 출력에 토큰이 없어야 한다
+    import http.client
+    import io
+    from contextlib import redirect_stdout
+
+    class Resp(io.BytesIO):
+        pass
+
+    class BrokenBody(io.BytesIO):
+        def read(self, *a):
+            raise http.client.IncompleteRead(b"")
+
+    def http_err(body):
+        return error.HTTPError("https://x/botSECRETTOKEN/", 500, "err", {}, body)
+
+    cases = [
+        (http.client.IncompleteRead(b""), False),
+        (http.client.BadStatusLine("x"), False),
+        (ConnectionResetError(), False),
+        (error.URLError("down"), False),
+        (AlarmTimeout(), False),
+        (http_err(io.BytesIO(b"[1]")), False),
+        (http_err(BrokenBody()), False),
+        (Resp(b"[1]"), False),
+        (Resp(b'{"ok": false, "description": "Bad Request"}'), False),
+        (Resp(b'{"ok": true}'), True),
+    ]
+    real_urlopen = request.urlopen
+    try:
+        for outcome, expected in cases:
+            def fake(*a, outcome=outcome, **k):
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                return outcome
+            request.urlopen = fake
+            out = io.StringIO()
+            with redirect_stdout(out):
+                assert send_telegram("t", ("1:SECRETTOKEN", "1")) is expected, outcome
+            assert "SECRETTOKEN" not in out.getvalue()
+            assert expected or out.getvalue(), f"실패가 조용함: {outcome!r}"
+    finally:
+        request.urlopen = real_urlopen
     print("자체검사 통과")
 
 
