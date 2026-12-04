@@ -11,8 +11,12 @@ import csv
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from urllib import error, parse, request
@@ -28,6 +32,11 @@ RECOVER_MARGIN = 0.5     # 27.0을 넘으면 고온, 26.5 이하로 내려와야
 SENSOR_DOWN_MIN = 5      # 센서가 이 시간(분) 넘게 응답하지 않으면 알림
 TELEGRAM_TIMEOUT_SEC = 10  # 연결·응답 단계마다 기다리는 시간
 TELEGRAM_TOTAL_SEC = 30    # 전송 한 번에 쓰는 최대 시간 (DNS 지연 등으로 측정이 밀리지 않게)
+PHOTO_WORDS = {"사진", "사진 촬영", "사진촬영", "/photo"}  # 텔레그램으로 이 중 하나를 보내면 촬영
+PHOTO_COOLDOWN_SEC = 10    # 이 시간 안에 다시 요청하면 안 찍는다 (연타 방지)
+CAPTURE_TIMEOUT_SEC = 15   # 카메라가 이 시간 안에 못 찍으면 실패 처리
+PHOTO_UPLOAD_SEC = 25      # 사진 업로드 한 번에 쓰는 최대 시간 (그동안 측정이 밀리므로 짧게)
+POLL_RETRY_SEC = 5         # 텔레그램 수신이 실패하면 이만큼 쉬고 다시 시도
 # \d는 아라비아 숫자 같은 비ASCII 숫자도 받으므로 [0-9]를 쓴다.
 TOKEN_RE = re.compile(r"[0-9]+:[A-Za-z0-9_-]+")       # BotFather 토큰 형식
 CHAT_ID_RE = re.compile(r"-?[0-9]+|@[A-Za-z0-9_]+")   # 숫자 id 또는 @채널이름
@@ -83,30 +92,165 @@ def telegram_config(env):
     return (token, chat_id), None
 
 
-def send_telegram(text, config):
-    """텔레그램으로 메시지를 보낸다. 성공하면 True. 실패 이유는 출력하되 토큰은 절대 출력하지 않는다."""
-    token, chat_id = config
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    data = parse.urlencode({"chat_id": chat_id, "text": text}).encode()
+def telegram_api(config, method, data, content_type=None, timeout=TELEGRAM_TIMEOUT_SEC):
+    """텔레그램 API를 호출한다. 성공하면 응답 dict, 실패하면 None. 실패 이유는 출력하되 토큰은 절대 출력하지 않는다."""
+    if isinstance(data, dict):
+        data = parse.urlencode(data).encode()
+    req = request.Request(f"https://api.telegram.org/bot{config[0]}/{method}", data=data)
+    if content_type:
+        req.add_header("Content-Type", content_type)
     try:
-        with request.urlopen(url, data=data, timeout=TELEGRAM_TIMEOUT_SEC) as resp:
+        with request.urlopen(req, timeout=timeout) as resp:
             body = json.load(resp)
         if isinstance(body, dict) and body.get("ok") is True:
-            return True
-        print(f"⚠ 텔레그램 전송 실패: {_description(body) or '응답이 ok가 아님'}")
+            return body
+        print(f"⚠ 텔레그램 {method} 실패: {_description(body) or '응답이 ok가 아님'}")
     except error.HTTPError as e:
         # 401 = 토큰 틀림, 400 "chat not found" = chat id 틀림. 응답 설명에는 토큰이 없다.
         try:
             reason = _description(json.load(e))
         except Exception:  # noqa: BLE001 - 오류 응답 본문이 깨져도 이유만 비우고 넘어간다
             reason = ""
-        print(f"⚠ 텔레그램 전송 실패: HTTP {e.code} {reason}")
+        print(f"⚠ 텔레그램 {method} 실패: HTTP {e.code} {reason}")
     except error.URLError as e:
-        print(f"⚠ 텔레그램 전송 실패 (네트워크): {e.reason}")
+        print(f"⚠ 텔레그램 {method} 실패 (네트워크): {e.reason}")
     except Exception as e:  # noqa: BLE001 - 아래 주석 참고, 실패는 출력함
         # 알림 실패가 감시를 멈추면 안 된다. str(e)에는 토큰이 담긴 URL이 들어갈 수 있어 이름만 출력.
-        print(f"⚠ 텔레그램 전송 실패: {type(e).__name__}")
-    return False
+        print(f"⚠ 텔레그램 {method} 실패: {type(e).__name__}")
+    return None
+
+
+def send_telegram(text, config):
+    """텔레그램으로 메시지를 보낸다. 성공하면 True."""
+    return telegram_api(config, "sendMessage", {"chat_id": config[1], "text": text}) is not None
+
+
+def parse_command(update, chat_id):
+    """설정된 chat에서 온 사진 요청이면 "photo", 아니면 None. 다른 사람이 봇에 보낸 명령은 무시한다."""
+    msg = update.get("message") if isinstance(update, dict) else None
+    if not isinstance(msg, dict) or not isinstance(msg.get("chat"), dict):
+        return None
+    chat = msg["chat"]
+    username = chat.get("username")
+    if chat_id != str(chat.get("id")) and not (isinstance(username, str) and chat_id == f"@{username}"):
+        return None
+    text = msg.get("text")
+    if not isinstance(text, str):
+        return None
+    return "photo" if text.strip().split("@")[0] in PHOTO_WORDS else None  # "/photo@내봇" → "/photo"
+
+
+def poll_commands(config, offset, wait_sec):
+    """최대 wait_sec초 동안 새 메시지를 기다린다. (명령 목록, 다음 offset)을 돌려준다. 실패하면 None."""
+    body = telegram_api(config, "getUpdates",
+                        {"offset": offset, "timeout": int(wait_sec), "allowed_updates": '["message"]'},
+                        timeout=wait_sec + TELEGRAM_TIMEOUT_SEC)
+    updates = body.get("result") if body else None
+    if not isinstance(updates, list):
+        return None
+    ids = [u["update_id"] for u in updates if isinstance(u, dict) and isinstance(u.get("update_id"), int)]
+    if ids:
+        offset = max(ids) + 1  # 받은 메시지는 확인 처리해서 다음 호출 때 다시 오지 않게 한다
+    return [c for u in updates if (c := parse_command(u, config[1]))], offset
+
+
+def multipart_body(fields, photo, boundary):
+    """sendPhoto용 multipart/form-data 본문. urllib에는 multipart 인코더가 없어서 직접 만든다."""
+    parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+             for k, v in fields.items()]
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="photo.jpg"\r\n'
+                 "Content-Type: image/jpeg\r\n\r\n".encode() + photo + f"\r\n--{boundary}--\r\n".encode())
+    return b"".join(parts)
+
+
+def send_photo(path, caption, config):
+    boundary = uuid.uuid4().hex
+    body = multipart_body({"chat_id": config[1], "caption": caption}, path.read_bytes(), boundary)
+    return telegram_api(config, "sendPhoto", body, f"multipart/form-data; boundary={boundary}",
+                        timeout=PHOTO_UPLOAD_SEC) is not None
+
+
+def take_photo(path):
+    """라즈베리파이 카메라로 촬영한다. 성공하면 None, 실패하면 이유."""
+    # Bookworm은 rpicam-still, 그 전 OS(Bullseye)는 libcamera-still
+    cmd = shutil.which("rpicam-still") or shutil.which("libcamera-still")
+    if cmd is None:
+        return "rpicam-still 없음 (sudo apt install rpicam-apps)"
+    try:
+        r = subprocess.run([cmd, "-n", "-t", "1000", "--width", "1920", "--height", "1080", "-o", str(path)],
+                           capture_output=True, text=True, timeout=CAPTURE_TIMEOUT_SEC, check=False)
+    except subprocess.TimeoutExpired:
+        return "카메라 응답 없음"
+    except OSError as e:
+        return f"카메라 실행 실패: {e}"
+    if r.returncode != 0 or not path.exists():
+        lines = r.stderr.strip().splitlines()
+        return lines[-1][:200] if lines else f"종료 코드 {r.returncode}"
+    return None
+
+
+def with_alarm(seconds, fn, *args):
+    """fn을 최대 seconds초만 실행한다 (DNS 지연은 urllib timeout으로 안 끊긴다). 시간 초과면 None."""
+    import signal
+    signal.alarm(int(seconds))
+    try:
+        result = fn(*args)  # 알람이 안에서 울리면 telegram_api가 실패로 처리
+        signal.alarm(0)  # try 안에서 끄므로, 끄기 직전에 울려도 아래 except가 잡는다
+        return result
+    except AlarmTimeout:  # 호출이 끝난 직후 알람이 울린 경우
+        print("⚠ 텔레그램 시간 초과")
+        return None
+    finally:
+        signal.alarm(0)  # fn이 다른 예외를 내도 알람이 남아 나중에 엉뚱한 곳에서 울리지 않게
+
+
+def handle_photo(config, caption):
+    """촬영해서 보낸다. 실패하면 이유를 텔레그램으로 답한다. 어떤 실패도 감시를 멈추지 않는다."""
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "photo.jpg"
+            why = take_photo(path)
+            if why:
+                print(f"⚠ 촬영 실패: {why}")
+                with_alarm(TELEGRAM_TOTAL_SEC, send_telegram, f"📷 촬영 실패: {why}", config)
+            elif with_alarm(PHOTO_UPLOAD_SEC, send_photo, path, caption, config):
+                print("📷 사진 전송")
+            else:
+                with_alarm(TELEGRAM_TOTAL_SEC, send_telegram, "📷 사진 전송 실패. 다시 보내 주세요", config)
+    except Exception as e:  # noqa: BLE001 - /tmp가 꽉 찬 경우 등. 사진 때문에 온도 감시가 죽으면 안 된다
+        print(f"⚠ 사진 처리 실패: {type(e).__name__}")
+
+
+def wait_for_commands(tg, seconds, offset, last_photo, caption):
+    """seconds초 동안 기다리면서 사진 요청을 처리한다. (다음 offset, 마지막 촬영 시각)을 돌려준다."""
+    deadline = time.monotonic() + seconds
+    while (left := deadline - time.monotonic()) > 0:
+        # 1초 미만이면 long-poll timeout이 0이 되어 요청을 연달아 보내므로 그냥 쉰다
+        if not tg or left < 1:
+            time.sleep(left)
+            break
+        if offset is None:
+            # 꺼져 있던 동안 쌓인 요청은 버린다 (재시작하자마자 사진이 찍히지 않게). offset -1 = 마지막 것만 받아 확인 처리
+            polled = with_alarm(TELEGRAM_TOTAL_SEC, poll_commands, tg, -1, 0)
+            if polled is None:
+                time.sleep(min(left, POLL_RETRY_SEC))
+            else:
+                offset = max(polled[1], 0)  # 쌓인 게 없으면 -1이 그대로 남으므로 0으로
+            continue
+        polled = with_alarm(left + TELEGRAM_TIMEOUT_SEC, poll_commands, tg, offset, left)
+        if polled is None:  # 네트워크 오류 등: 잠깐 쉬고 다시 받는다
+            time.sleep(min(max(deadline - time.monotonic(), 0), POLL_RETRY_SEC))
+            continue
+        cmds, offset = polled
+        if "photo" not in cmds:  # 한 번에 여러 번 요청해도 한 장만 찍는다
+            continue
+        now = time.monotonic()
+        if last_photo is not None and now - last_photo < PHOTO_COOLDOWN_SEC:
+            with_alarm(TELEGRAM_TOTAL_SEC, send_telegram, "📷 방금 찍었어요. 잠시 후 다시 보내 주세요", tg)
+            continue
+        handle_photo(tg, caption)
+        last_photo = time.monotonic()  # 쿨다운은 전송이 끝난 뒤부터 센다
+    return offset, last_photo
 
 
 def _description(body):
@@ -152,25 +296,20 @@ def main():
         """메시지가 없거나, 텔레그램이 꺼져 있거나, 전송에 성공하면 True."""
         if msg is None or tg is None:
             return True
-        signal.alarm(TELEGRAM_TOTAL_SEC)
-        try:
-            ok = send_telegram(msg, tg)  # 알람이 안에서 울리면 send_telegram이 실패로 처리
-            signal.alarm(0)
-            return ok
-        except AlarmTimeout:  # 전송이 끝난 직후 알람이 울린 경우
-            signal.alarm(0)
-            print("⚠ 텔레그램 전송 시간 초과")
-            return False
+        return with_alarm(TELEGRAM_TOTAL_SEC, send_telegram, msg, tg) is True
 
+    offset = None  # None = 쌓인 요청을 아직 안 버림 (대기 루프에서 처리)
     if tg is None:
         print(f"⚠ 텔레그램 알림 꺼짐: {why}")
-    elif notify(f"🦎 모니터 시작 (고온 기준 {TEMP_MAX}°C 초과)"):
-        print("텔레그램 연결 확인")
     else:
-        print("⚠ 텔레그램 시작 메시지 전송 실패. 감시는 계속하고, 알림은 다음 측정 때 다시 시도한다.")
+        if notify(f"🦎 모니터 시작 (고온 기준 {TEMP_MAX}°C 초과). '사진'을 보내면 찍어 보내요"):
+            print("텔레그램 연결 확인")
+        else:
+            print("⚠ 텔레그램 시작 메시지 전송 실패. 감시는 계속하고, 알림은 다음 측정 때 다시 시도한다.")
 
     was_hot, last_sent = False, None
     sensor_alerted, last_ok = False, time.monotonic()
+    last_photo, caption = None, "🦎 센서 값 없음"
     try:
         while True:
             signal.alarm(READ_TIMEOUT_SEC)
@@ -184,7 +323,8 @@ def main():
                 msg, alerted = decide_sensor_alert(sensor_alerted, False, time.monotonic(), last_ok)
                 if notify(msg):
                     sensor_alerted = alerted
-                time.sleep(2)
+                caption = "🦎 센서 응답 없음"
+                offset, last_photo = wait_for_commands(tg, 2, offset, last_photo, caption)
                 continue
             last_ok = time.monotonic()
             msg, alerted = decide_sensor_alert(sensor_alerted, True, last_ok, last_ok)
@@ -204,7 +344,8 @@ def main():
                 was_hot, last_sent = now_hot, sent_at
             status = "⚠ " + " / ".join(alerts) if alerts else "정상"
             print(f"{datetime.now():%H:%M:%S}  {temp:.1f}°C  {hum:.1f}%  {status}")
-            time.sleep(INTERVAL_SEC)
+            caption = f"🦎 {datetime.now():%H:%M} 측정 {temp:.1f}°C {hum:.1f}%"
+            offset, last_photo = wait_for_commands(tg, INTERVAL_SEC, offset, last_photo, caption)
     except KeyboardInterrupt:
         print("종료")
 
@@ -302,6 +443,60 @@ def self_test():
             assert expected or out.getvalue(), f"실패가 조용함: {outcome!r}"
     finally:
         request.urlopen = real_urlopen
+
+    # 사진 명령: 내 chat에서 온 키워드만 받는다
+    def upd(text, chat_id=987654, uid=1):
+        return {"update_id": uid, "message": {"chat": {"id": chat_id}, "text": text}}
+    assert parse_command(upd("사진"), "987654") == "photo"
+    assert parse_command(upd(" 사진 촬영 "), "987654") == "photo"
+    assert parse_command(upd("/photo@my_bot"), "987654") == "photo"
+    assert parse_command(upd("사진", chat_id=111), "987654") is None   # 다른 사람은 무시
+    assert parse_command(upd("안녕"), "987654") is None
+    assert parse_command({"update_id": 1, "message": {"chat": {"id": 987654}}}, "987654") is None  # 스티커 등
+    assert parse_command({"update_id": 1, "message": "x"}, "987654") is None
+    assert parse_command(upd("사진", chat_id=5), "@None") is None  # username 없는 chat이 "@None"과 맞으면 안 됨
+
+    # 대기 루프: 첫 요청은 촬영, 쿨다운 안의 재요청은 답장만, offset 이어받기, 폴링 실패면 종료
+    g = globals()
+    saved = {k: g[k] for k in ("with_alarm", "handle_photo", "send_telegram")}
+    real_sleep, real_mono = time.sleep, time.monotonic
+    import itertools
+    polls = itertools.chain([(["photo"], 11), ([], 12), (["photo"], 13), None], itertools.repeat(None))
+    calls, clock = [], [100.0]
+    try:
+        g["with_alarm"] = lambda sec, fn, *a: fn(*a)
+        g["poll_commands"], real_poll = (lambda tg, off, left: (calls.append(("poll", off)), next(polls))[1]), poll_commands
+        g["handle_photo"] = lambda tg, cap: calls.append(("photo", cap))
+        g["send_telegram"] = lambda text, tg: calls.append(("reply", text))
+        time.sleep = lambda s: (calls.append(("sleep",)), clock.__setitem__(0, clock[0] + s))
+        time.monotonic = lambda: clock[0]
+        offset, last = wait_for_commands(("1:T", "1"), 60, 10, None, "cap")
+    finally:
+        g.update(saved)
+        g["poll_commands"] = real_poll
+        time.sleep, time.monotonic = real_sleep, real_mono
+    # 폴링 실패 뒤에도 쉬었다가 다시 받는다 (남은 60초를 그냥 버리지 않음)
+    assert [c[0] for c in calls][:9] == ["poll", "photo", "poll", "poll", "reply", "poll", "sleep", "poll", "sleep"], calls
+    assert [c[1] for c in calls if c[0] == "poll"][:4] == [10, 11, 12, 13] and offset == 13 and last == 100.0
+
+    # getUpdates: offset을 넘기고, 깨진 응답이면 None
+    try:
+        for payload, expected in [
+            ({"ok": True, "result": [upd("사진", uid=5), upd("안녕", uid=6), upd("사진", 111, uid=7)]},
+             (["photo"], 8)),
+            ({"ok": True, "result": []}, ([], 3)),
+            ({"ok": True, "result": "x"}, None),
+        ]:
+            request.urlopen = lambda *a, p=payload, **k: Resp(json.dumps(p).encode())
+            with redirect_stdout(io.StringIO()):
+                assert poll_commands(("1:T", "987654"), 3, 5) == expected, payload
+    finally:
+        request.urlopen = real_urlopen
+
+    body = multipart_body({"chat_id": "1", "caption": "🦎 24.0°C"}, b"\xff\xd8JPEG", "BND")
+    assert body.startswith(b"--BND\r\n") and body.endswith(b"\r\n--BND--\r\n")
+    assert b'name="photo"; filename="photo.jpg"' in body and b"\xff\xd8JPEG" in body
+    assert "🦎 24.0°C".encode() in body
     print("자체검사 통과")
 
 
