@@ -16,7 +16,7 @@
 monitor.py            측정·판단·기록·텔레그램 알림 (프로그램 전체)
 requirements.txt      파이썬 라이브러리 목록
 docs/demo_log.csv     시연 때 측정한 데이터
-docs/images/          배선도, 시연 화면
+docs/images/          배선도, 시연 화면·사진
 presentation/         발표 자료 (pptx)
 ```
 
@@ -36,6 +36,10 @@ presentation/         발표 자료 (pptx)
 | 라즈베리파이 터미널 | 폰으로 받은 텔레그램 알림 |
 |---|---|
 | <img src="docs/images/terminal.png" alt="터미널 출력" width="480"> | <img src="docs/images/telegram.jpg" alt="텔레그램 알림" width="260"> |
+
+실제 시연 화면: 노트북에서 SSH로 파이에 접속해 실행한 터미널(왼쪽)과, 같은 측정값이 도착한 폰 텔레그램(오른쪽)
+
+<img src="docs/images/live.jpg" alt="노트북 터미널과 폰 텔레그램을 함께 찍은 실제 시연 화면" width="720">
 
 ## 기능
 
